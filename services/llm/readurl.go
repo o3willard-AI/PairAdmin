@@ -25,7 +25,6 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"html"
@@ -36,18 +35,16 @@ import (
 	"strings"
 	"time"
 
-	xhtml "golang.org/x/net/html"
-
 	"pairadmin/services/llm/policy"
 )
 
 // ReadURL limits. MaxBodyBytes is ~256k tokens of text.
 const (
-	MaxBodyBytes    = 1 << 20 // 1 MiB
-	MaxRedirects    = 5
-	RequestTimeout  = 30 * time.Second
-	ReadUserAgent   = "PairAdmin read_url/1.0"
-	TruncationNote  = "[read_url: content truncated to the final %d bytes of %d bytes fetched]"
+	MaxBodyBytes   = 1 << 20 // 1 MiB
+	MaxRedirects   = 5
+	RequestTimeout = 30 * time.Second
+	ReadUserAgent  = "PairAdmin read_url/1.0"
+	TruncationNote = "[read_url: content truncated to the final %d bytes of %d bytes fetched]"
 )
 
 // FetchFunc performs one HTTP request. It is a var so tests can inject a
@@ -60,13 +57,13 @@ var FetchFunc = func(ctx context.Context, req *http.Request) (*http.Response, er
 // ReadURLResult is the raw outcome of one fetch. Content is the extracted
 // text (not yet redacted — run it through the filter pipeline first).
 type ReadURLResult struct {
-	URL           string // final URL after redirects
-	Content       string // extracted, whitespace-normalized text
-	FetchedBytes  int    // raw body bytes received
-	Truncated     bool   // body exceeded MaxBodyBytes; Content is the tail
-	Insecure      bool   // http (not https) was used — caller must log/audit
-	ContentType   string
-	StatusCode    int
+	URL          string // final URL after redirects
+	Content      string // extracted, whitespace-normalized text
+	FetchedBytes int    // raw body bytes received
+	Truncated    bool   // body exceeded MaxBodyBytes; Content is the tail
+	Insecure     bool   // http (not https) was used — caller must log/audit
+	ContentType  string
+	StatusCode   int
 }
 
 // CheckEgress reports whether the policy bundle permits fetching u.
@@ -247,54 +244,27 @@ func isTextContentType(mt string) bool {
 	return false
 }
 
-// ExtractText strips markup and returns readable text. HTML/XML bodies are
-// parsed; script/style bodies are dropped entirely; entities are
-// unescaped; whitespace is collapsed. Plain text passes through with only
-// whitespace normalization. Nothing here executes fetched content.
+// ExtractText strips markup and returns readable text. Script/style bodies
+// are dropped entirely; entities are unescaped; whitespace is collapsed.
+// Plain text passes through with only whitespace normalization. Nothing
+// here executes fetched content.
+//
+// It deliberately does NOT parse HTML with a DOM parser: the only DOM
+// parser available (x/net/html) carries a reachable govulncheck finding
+// (GO-2026-6860), and this repo's CI treats any reachable vulnerability
+// as a hard-gate failure. A tag stripper is sufficient for a low-bar
+// read tool that only needs readable text, and keeps the dependency
+// graph unchanged.
 func ExtractText(body []byte, mediaType string) string {
 	if !strings.Contains(mediaType, "html") && !strings.Contains(mediaType, "xml") {
 		return normalizeWhitespace(string(body))
 	}
-
-	doc, err := xhtml.Parse(bytes.NewReader(body))
-	if err != nil {
-		// Fall back to a regex-grade strip so a malformed page still
-		// yields readable text instead of an error.
-		return normalizeWhitespace(stripTagsFallback(string(body)))
-	}
-
-	var sb strings.Builder
-	var walk func(*xhtml.Node)
-	walk = func(n *xhtml.Node) {
-		switch n.Type {
-		case xhtml.TextNode:
-			sb.WriteString(n.Data)
-			sb.WriteString(" ")
-		case xhtml.ElementNode:
-			switch n.Data {
-			case "script", "style", "noscript", "template", "svg":
-				return // drop subtree
-			case "br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6":
-				sb.WriteString("\n")
-			}
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				walk(c)
-			}
-			return
-		default:
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				walk(c)
-			}
-			return
-		}
-	}
-	walk(doc)
-	return normalizeWhitespace(html.UnescapeString(sb.String()))
+	return normalizeWhitespace(html.UnescapeString(stripTags(string(body))))
 }
 
-// stripTagsFallback is a last-resort tag stripper for HTML the parser
-// rejected. Scripts/styles are removed first so their bodies never leak.
-func stripTagsFallback(s string) string {
+// stripTags removes script/style subtrees first so their bodies never leak,
+// then strips every tag. Malformed HTML still yields readable text.
+func stripTags(s string) string {
 	lower := strings.ToLower(s)
 	for _, tag := range []string{"script", "style"} {
 		for {
