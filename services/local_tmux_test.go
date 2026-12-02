@@ -2,7 +2,6 @@ package services
 
 import (
 	"os"
-	"strings"
 	"testing"
 	"time"
 )
@@ -72,15 +71,13 @@ func TestOpenLocalTMTerminal_CommandConstructionWithSanitizedName(t *testing.T) 
 		t.Fatal("expected tab session to be registered in svc.sessions")
 	}
 
+	// Subscribe + attach as TerminalPreview does on mount (see attachTab).
+	attached := attachTab(t, svc, getEvents, tabId)
+
 	deadline := time.Now().Add(3 * time.Second)
 	found := false
 	for time.Now().Before(deadline) && !found {
-		for _, ev := range getEvents("pty:output") {
-			if out, ok := ev.(PTYOutputEvent); ok && strings.Contains(out.Data, "tmux new-session -A -s mysession") {
-				found = true
-				break
-			}
-		}
+		found = attached("tmux new-session -A -s mysession")
 		if !found {
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -107,15 +104,12 @@ func TestOpenLocalTMTerminal_PlainShellWhenTmuxNameEmpty(t *testing.T) {
 	}
 	defer svc.CloseTerminal(tabId)
 
+	attached := attachTab(t, svc, getEvents, tabId)
+
 	deadline := time.Now().Add(3 * time.Second)
 	found := false
 	for time.Now().Before(deadline) && !found {
-		for _, ev := range getEvents("pty:output") {
-			if out, ok := ev.(PTYOutputEvent); ok && strings.Contains(out.Data, "tmux new-session -A -s "+defaultTmuxSessionName) {
-				found = true
-				break
-			}
-		}
+		found = attached("tmux new-session -A -s " + defaultTmuxSessionName)
 		if !found {
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -147,15 +141,12 @@ func TestOpenRemoteTerminal_LocalKindDispatch(t *testing.T) {
 	}
 	defer svc.CloseTerminal(tabId)
 
+	attached := attachTab(t, svc, getEvents, tabId)
+
 	deadline := time.Now().Add(3 * time.Second)
 	found := false
 	for time.Now().Before(deadline) && !found {
-		for _, ev := range getEvents("pty:output") {
-			if out, ok := ev.(PTYOutputEvent); ok && strings.Contains(out.Data, "tmux new-session -A -s dispatch-test") {
-				found = true
-				break
-			}
-		}
+		found = attached("tmux new-session -A -s dispatch-test")
 		if !found {
 			time.Sleep(20 * time.Millisecond)
 		}

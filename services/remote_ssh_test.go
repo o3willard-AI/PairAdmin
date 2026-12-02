@@ -144,6 +144,35 @@ func newTestPTYService() (*PTYService, func(event string) []interface{}) {
 	return svc, getEvents
 }
 
+// attachTab mirrors what TerminalPreview does the moment a tab's terminal
+// component mounts: subscribe to "pty:output" (already collected by
+// getEvents) and then AttachTerminal. Output the backend produced BEFORE that
+// point arrives as the returned replay string rather than as an event — see
+// emitOutput — so a test asserting on what a session echoed has to search
+// both. Returns a predicate over the replay plus all later events.
+func attachTab(t *testing.T, svc *PTYService, getEvents func(string) []interface{}, tabId string) func(string) bool {
+	t.Helper()
+
+	replay, err := svc.AttachTerminal(tabId)
+	if err != nil {
+		t.Fatalf("AttachTerminal(%q) unexpected error: %v", tabId, err)
+	}
+
+	return func(needle string) bool {
+		if strings.Contains(replay, needle) {
+			return true
+		}
+
+		for _, ev := range getEvents("pty:output") {
+			if out, ok := ev.(PTYOutputEvent); ok && strings.Contains(out.Data, needle) {
+				return true
+			}
+		}
+
+		return false
+	}
+}
+
 func splitTestAddr(t *testing.T, addr string) (string, int) {
 	t.Helper()
 	host, portStr, err := net.SplitHostPort(addr)
@@ -193,6 +222,10 @@ func TestOpenSSHTerminal_PasswordAuth_EchoesInputAndCloses(t *testing.T) {
 		t.Errorf("expected resolved tabId %q, got %q", tabId, resolvedId)
 	}
 
+	// Subscribe + attach as TerminalPreview does on mount, so output produced
+	// before the frontend could listen is searched as the replay string.
+	attached := attachTab(t, svc, getEvents, tabId)
+
 	if err := svc.WriteInput(tabId, "hello\n"); err != nil {
 		t.Fatalf("WriteInput() unexpected error: %v", err)
 	}
@@ -200,18 +233,13 @@ func TestOpenSSHTerminal_PasswordAuth_EchoesInputAndCloses(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	found := false
 	for time.Now().Before(deadline) && !found {
-		for _, ev := range getEvents("pty:output") {
-			if out, ok := ev.(PTYOutputEvent); ok && strings.Contains(out.Data, "hello") {
-				found = true
-				break
-			}
-		}
+		found = attached("hello")
 		if !found {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
 	if !found {
-		t.Fatal("expected echoed 'hello' in a pty:output event, got none")
+		t.Fatal("expected echoed 'hello' in the replayed output or a pty:output event, got none")
 	}
 
 	if err := svc.ResizeTerminal(tabId, 100, 30); err != nil {
@@ -307,15 +335,12 @@ func TestOpenSSHTerminal_UseTmux_SendsCreateOrAttachCommand(t *testing.T) {
 	}
 	defer svc.CloseTerminal(tabId)
 
+	attached := attachTab(t, svc, getEvents, tabId)
+
 	deadline := time.Now().Add(3 * time.Second)
 	found := false
 	for time.Now().Before(deadline) && !found {
-		for _, ev := range getEvents("pty:output") {
-			if out, ok := ev.(PTYOutputEvent); ok && strings.Contains(out.Data, "tmux new-session -A -s mysession") {
-				found = true
-				break
-			}
-		}
+		found = attached("tmux new-session -A -s mysession")
 		if !found {
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -347,12 +372,16 @@ func TestOpenSSHTerminal_NoTmux_NoTmuxCommandSent(t *testing.T) {
 	}
 	defer svc.CloseTerminal(tabId)
 
+	// Subscribe + attach the way TerminalPreview does, so this absence check
+	// covers the replayed output too — pre-attach output is buffered rather
+	// than emitted, and without the replay this assertion would pass
+	// vacuously no matter what the session printed.
+	attached := attachTab(t, svc, getEvents, tabId)
+
 	// Give any (incorrectly-firing) tmux goroutine a chance to run before asserting absence.
 	time.Sleep(100 * time.Millisecond)
-	for _, ev := range getEvents("pty:output") {
-		if out, ok := ev.(PTYOutputEvent); ok && strings.Contains(out.Data, "tmux") {
-			t.Fatalf("expected no tmux command when UseTmux=false, got output: %q", out.Data)
-		}
+	if attached("tmux") {
+		t.Fatal("expected no tmux command when UseTmux=false, but the terminal output contained one")
 	}
 }
 

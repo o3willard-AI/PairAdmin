@@ -30,7 +30,25 @@ type ptySession struct {
 	sshStdin  io.WriteCloser // non-nil for "ssh:" remote sessions
 
 	winrm *winrmSession // non-nil for "winrm:" remote sessions
+
+	// attached is set by AttachTerminal once the frontend's terminal
+	// component has subscribed to "pty:output" for this tab. Until then,
+	// output accumulates in pending instead of being emitted — see
+	// emitOutput for why.
+	attached bool
+
+	// pending is the pre-attach output buffer, handed to the frontend by
+	// AttachTerminal and then cleared. Bounded to maxPendingOutputBytes.
+	pending []byte
 }
+
+// maxPendingOutputBytes caps the per-tab pre-attach output buffer. Terminal
+// output is not replayable, so this buffer only has to survive the gap
+// between the PTY starting and TerminalPreview subscribing (tens of
+// milliseconds: a shell prompt plus a tool's startup queries). If it is ever
+// exceeded, the OLDEST bytes are dropped and the most recent output is kept,
+// matching what a scrollback-limited terminal would show.
+const maxPendingOutputBytes = 64 * 1024
 
 // PTYOutputEvent is emitted on "pty:output" events.
 type PTYOutputEvent struct {
@@ -107,10 +125,7 @@ func (s *PTYService) pumpPTYOutput(tabId string, ptmx *os.File) {
 	for {
 		n, err := ptmx.Read(buf)
 		if n > 0 {
-			s.emitFn(s.ctx, "pty:output", PTYOutputEvent{
-				TabID: tabId,
-				Data:  string(buf[:n]),
-			})
+			s.emitOutput(tabId, string(buf[:n]))
 		}
 		if err != nil {
 			s.mu.Lock()
@@ -124,6 +139,84 @@ func (s *PTYService) pumpPTYOutput(tabId string, ptmx *os.File) {
 			return
 		}
 	}
+}
+
+// emitOutput is the single funnel for terminal output, replacing the direct
+// "pty:output" emits that used to sit in every read loop (local PTY, ConPTY,
+// SSH, WinRM).
+//
+// Why a funnel: Wails events have no replay. A tab's PTY starts pumping as
+// soon as OpenNewTerminal returns, but TerminalPreview only subscribes to
+// "pty:output" after that call resolves AND React has mounted the tab
+// (NewTerminalDialog awaits OpenNewTerminal before adding the tab to the
+// store). Everything produced in that window was dropped on the floor —
+// including the shell's first prompt, and any query a tool sends at startup.
+// That last case is what issue #78 ran into: a TUI that asks the terminal for
+// its background (OSC 11) at startup gets no answer at all, falls back to its
+// dark palette on a light terminal, and its secondary text becomes
+// unreadable. Hermes's querier never times out on a missing reply, so the
+// failure is completely silent.
+//
+// So: buffer until the frontend attaches, then stream. AttachTerminal hands
+// the buffered bytes over and flips the session to streaming, which keeps
+// ordering exact — a chunk is either buffered or emitted, never both, and the
+// frontend writes the replay before any post-attach chunk it held back.
+func (s *PTYService) emitOutput(tabId, data string) {
+	s.mu.Lock()
+	session, ok := s.sessions[tabId]
+	if ok && !session.attached {
+		session.pending = appendBounded(session.pending, data, maxPendingOutputBytes)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	s.emitFn(s.ctx, "pty:output", PTYOutputEvent{
+		TabID: tabId,
+		Data:  data,
+	})
+}
+
+// appendBounded appends data to buf, keeping only the last limit bytes. A
+// fresh slice is returned when trimming (never a re-slice of buf), so the
+// caller's buffer can be handed to the frontend without aliasing whatever the
+// next append writes.
+func appendBounded(buf []byte, data string, limit int) []byte {
+	if len(data) >= limit {
+		return []byte(data[len(data)-limit:])
+	}
+
+	if len(buf)+len(data) <= limit {
+		return append(buf, data...)
+	}
+
+	drop := len(buf) + len(data) - limit
+	kept := make([]byte, 0, limit)
+	kept = append(kept, buf[drop:]...)
+	kept = append(kept, data...)
+
+	return kept
+}
+
+// AttachTerminal marks tabId as streamed-to and returns whatever output the
+// backend accumulated before the frontend subscribed — empty when nothing was
+// buffered (the frontend won the race, or the tab is not a PTY-backed
+// session). Called by TerminalPreview immediately after it subscribes to
+// "pty:output"; see emitOutput.
+func (s *PTYService) AttachTerminal(tabId string) (string, error) {
+	s.mu.Lock()
+	session, ok := s.sessions[tabId]
+	if !ok {
+		s.mu.Unlock()
+		return "", nil
+	}
+
+	session.attached = true
+	buffered := session.pending
+	session.pending = nil
+	s.mu.Unlock()
+
+	return string(buffered), nil
 }
 
 // OpenRemoteTerminal opens a remote SSH or WinRM session for tabId (expected to be
