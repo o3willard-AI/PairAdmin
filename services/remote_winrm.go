@@ -117,10 +117,7 @@ func (s *PTYService) pumpWinRMOutput(tabId string, r io.Reader) {
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			s.emitFn(s.ctx, "pty:output", PTYOutputEvent{
-				TabID: tabId,
-				Data:  string(buf[:n]),
-			})
+			s.emitOutput(tabId, string(buf[:n]))
 		}
 		if err != nil {
 			s.mu.Lock()
@@ -183,10 +180,7 @@ func (s *PTYService) feedWinRMInput(tabId string, session *winrmSession, data st
 		cmd := session.cmd
 		go func(line string) {
 			if _, err := cmd.Stdin.Write([]byte(line + "\r\n")); err != nil {
-				s.emitFn(s.ctx, "pty:output", PTYOutputEvent{
-					TabID: tabId,
-					Data:  fmt.Sprintf("\r\n[winrm write error: %v]\r\n", err),
-				})
+				s.emitOutput(tabId, fmt.Sprintf("\r\n[winrm write error: %v]\r\n", err))
 			}
 		}(line)
 	}

@@ -62,6 +62,10 @@ vi.mock("../../../../wailsjs/go/services/PTYService", () => ({
   GetWindowsContent: vi.fn(() => Promise.resolve("")),
   WriteInput: (...args: unknown[]) => mockWriteInput(...args),
   ResizeTerminal: vi.fn(() => Promise.resolve()),
+  // TerminalPreview attaches on mount to collect output the backend buffered
+  // before it subscribed (see TerminalPreview.osc11.test.tsx for the real
+  // xterm.js round-trip). Empty replay = nothing was missed.
+  AttachTerminal: vi.fn(() => Promise.resolve("")),
 }));
 vi.mock("../../../../wailsjs/runtime/runtime", () => ({
   EventsOn: vi.fn(() => () => {}),

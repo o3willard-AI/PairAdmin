@@ -80,10 +80,7 @@ func (s *PTYService) openWindowsConPTY(tabId string) (string, error) {
 			n, err := cpty.Read(buf)
 			if n > 0 {
 				logPty(fmt.Sprintf("Read %d bytes for %s: %q", n, tabId, string(buf[:n])))
-				s.emitFn(s.ctx, "pty:output", PTYOutputEvent{
-					TabID: tabId,
-					Data:  string(buf[:n]),
-				})
+				s.emitOutput(tabId, string(buf[:n]))
 			}
 			if err != nil {
 				logPty(fmt.Sprintf("Read goroutine exiting for %s: %v", tabId, err))

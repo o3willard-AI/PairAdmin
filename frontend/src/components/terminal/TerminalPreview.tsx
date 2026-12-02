@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { CanvasAddon } from "@xterm/addon-canvas";
 import "@xterm/xterm/css/xterm.css";
 import { useTerminalStore } from "@/stores/terminalStore";
-import { GetWindowsContent, WriteInput, ResizeTerminal } from "../../../wailsjs/go/services/PTYService";
+import { GetWindowsContent, WriteInput, ResizeTerminal, AttachTerminal } from "../../../wailsjs/go/services/PTYService";
 import { EventsOn } from "../../../wailsjs/runtime/runtime";
 
 interface AdapterStatusInfo {
@@ -240,12 +240,50 @@ export function TerminalPreview({ tabId, adapterStatus }: TerminalPreviewProps) 
         }).catch(() => {});
       }, 500);
     } else {
-      // Push-based model (PTY events) for other platforms/adapters
+      // Push-based model (PTY events) for other platforms/adapters.
+      //
+      // Subscribe first, then AttachTerminal. The PTY is already running and
+      // emitting by the time this component mounts — NewTerminalDialog awaits
+      // OpenNewTerminal before the tab is added to the store, so the shell's
+      // first output always predates this effect — and Wails events are not
+      // replayed. The backend therefore buffers output until it is told a
+      // terminal is listening, and hands that buffer over in the
+      // AttachTerminal reply. Everything is then written in order: the replay
+      // first, then the chunks that arrived while the attach call was in
+      // flight (held back rather than written, so nothing lands out of order).
+      //
+      // Without this, the first output of every tab is lost — and a tool that
+      // asks the terminal a question at startup never gets an answer. The
+      // motivating case is the OSC-11 background query: xterm.js only answers
+      // queries it actually parsed, so a dropped query makes a light terminal
+      // look dark to the tool, which then paints its dark palette on white
+      // (issue #78: "secondary" text unreadable in light mode).
+      let attaching = true;
+      const heldChunks: string[] = [];
+
+      const releaseHeldOutput = (buffered: string | undefined) => {
+        if (disposed.current) return;
+        if (buffered) term.write(buffered);
+        attaching = false;
+        for (const chunk of heldChunks) term.write(chunk);
+        heldChunks.length = 0;
+      };
+
       unsubPtyOutput = EventsOn("pty:output", ((event: { tabId: string; data: string }) => {
-        if (event.tabId === tabId && !disposed.current) {
-          term.write(event.data);
+        if (event.tabId !== tabId || disposed.current) return;
+        if (attaching) {
+          heldChunks.push(event.data);
+          return;
         }
+        term.write(event.data);
       }) as (...args: unknown[]) => void);
+
+      AttachTerminal(tabId)
+        .then(releaseHeldOutput)
+        // A failed attach must not stall the terminal: release whatever was
+        // held and keep streaming. Worst case we are back to the old behavior
+        // (pre-mount output missing) instead of a frozen pane.
+        .catch(() => releaseHeldOutput(undefined));
     }
 
     // xterm input → PTY

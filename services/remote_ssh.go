@@ -300,10 +300,7 @@ func (s *PTYService) pumpSSHOutput(tabId string, r io.Reader) {
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			s.emitFn(s.ctx, "pty:output", PTYOutputEvent{
-				TabID: tabId,
-				Data:  string(buf[:n]),
-			})
+			s.emitOutput(tabId, string(buf[:n]))
 		}
 		if err != nil {
 			s.mu.Lock()
