@@ -324,7 +324,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [verify-version, build-linux, build-windows, build-macos, sbom]
+    needs: [verify-version, build-linux, build-windows, sbom]  # macOS gated out temporarily (Apple agreement + .p12 format pending); restore build-macos when fixed
     runs-on: ubuntu-latest
     permissions:
       contents: write # the ONLY job that writes: it creates the GitHub Release
